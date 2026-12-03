@@ -344,6 +344,196 @@ func (e *NychieChessEngine) ForwardWithHidden(x *[15 * 64]float32) (policy [4096
 	return policy, value, pHidden, vHidden, nil
 }
 
+func pieceMaterialValue(p int) float64 {
+	switch absInt(p) {
+	case Pawn:
+		return 100
+	case Knight:
+		return 320
+	case Bishop:
+		return 330
+	case Rook:
+		return 500
+	case Queen:
+		return 900
+	case King:
+		return 20000
+	default:
+		return 0
+	}
+}
+
+func evalStaticForSide(b *Board, side int) float64 {
+	st, winner := b.Status()
+	if st == "checkmate" {
+		if (side == White && winner == "white") || (side == Black && winner == "black") {
+			return 100000
+		}
+		return -100000
+	}
+	if st == "stalemate" || st == "draw_50_move" || st == "draw_repetition" || st == "draw_insufficient_material" {
+		return 0
+	}
+	var score float64
+	for sq := 0; sq < 64; sq++ {
+		p := b.Squares[sq]
+		if p == Empty {
+			continue
+		}
+		val := pieceMaterialValue(p)
+		r := sqRank(sq)
+		f := sqFile(sq)
+		center := 3.5 - math.Abs(float64(f)-3.5) + 3.5 - math.Abs(float64(r)-3.5)
+		pt := absInt(p)
+		if pt == Pawn || pt == Knight || pt == Bishop {
+			val += center * 5.0
+		}
+		if pieceSide(p) == side {
+			score += val
+		} else {
+			score -= val
+		}
+	}
+	return score
+}
+
+func cloneBoardLight(b *Board) *Board {
+	cp := *b
+	cp.History = append([]MoveRecord(nil), b.History...)
+	cp.PosCounts = make(map[string]int, len(b.PosCounts))
+	for k, v := range b.PosCounts {
+		cp.PosCounts[k] = v
+	}
+	return &cp
+}
+
+// rankMovesTactical combines the BossChessNet policy prior with a fast 1-ply
+// tactical lookahead (checkmate-in-1, material/hang check, center control)
+// so games are realistic, non-repetitive, and tactically sound.
+func rankMovesTactical(b *Board, logits *[4096]float32, actionMap map[int][]Move, actions []int, temperature float64) ([]NychieMoveCandidate, []int, []float64) {
+	temp := temperature
+	if temp <= 0 {
+		temp = 0.35
+	}
+	maxLogit := math.Inf(-1)
+	for _, act := range actions {
+		v := float64(logits[act]) / temp
+		if v > maxLogit {
+			maxLogit = v
+		}
+	}
+	prior := make(map[int]float64, len(actions))
+	var sumExp float64
+	for _, act := range actions {
+		p := math.Exp(float64(logits[act])/temp - maxLogit)
+		prior[act] = p
+		sumExp += p
+	}
+	for act := range prior {
+		prior[act] /= sumExp
+	}
+
+	pickMove := func(act int) Move {
+		cands := actionMap[act]
+		for _, c := range cands {
+			if c.Promotion == Queen {
+				return c
+			}
+		}
+		return cands[0]
+	}
+
+	mySide := b.SideToMove
+	openingJitter := 0.0
+	if len(b.History) < 12 {
+		openingJitter = 18.0
+	}
+
+	type scoredAct struct {
+		act   int
+		uci   string
+		score float64
+		prior float64
+	}
+	scoredList := make([]scoredAct, 0, len(actions))
+	for _, act := range actions {
+		mv := pickMove(act)
+		child := cloneBoardLight(b)
+		if _, err := child.ApplyUCIMove(mv.UCI); err != nil {
+			continue
+		}
+		st, _ := child.Status()
+		var tac float64
+		if st == "checkmate" {
+			tac = 100000
+		} else {
+			// Worst-case opponent immediate capture/checkmate response
+			worst := evalStaticForSide(child, mySide)
+			oppMoves := child.LegalMoves()
+			if len(oppMoves) > 0 {
+				worstReply := math.Inf(1)
+				checked := 0
+				for _, om := range oppMoves {
+					// Check captures, promotions, or checks first for speed
+					if child.Squares[om.To] == Empty && om.Promotion == 0 && !om.IsEP {
+						continue
+					}
+					checked++
+					gc := cloneBoardLight(child)
+					if _, err := gc.ApplyUCIMove(om.UCI); err == nil {
+						s := evalStaticForSide(gc, mySide)
+						if s < worstReply {
+							worstReply = s
+						}
+					}
+				}
+				if checked > 0 && worstReply < worst {
+					worst = worstReply
+				}
+			}
+			tac = worst
+		}
+
+		// Discourage immediate threefold repetition when ahead or early
+		if child.PosCounts[child.PositionHash()] >= 2 {
+			tac -= 60.0
+		}
+
+		nnBonus := math.Log(prior[act]+1e-6) * 14.0
+		jitter := (rand.Float64() - 0.5) * openingJitter
+		scoredList = append(scoredList, scoredAct{
+			act:   act,
+			uci:   mv.UCI,
+			score: tac + nnBonus + jitter,
+			prior: prior[act],
+		})
+	}
+
+	sort.Slice(scoredList, func(i, j int) bool {
+		return scoredList[i].score > scoredList[j].score
+	})
+
+	// Convert top scores to normalized probabilities for display/sampling
+	maxS := scoredList[0].score
+	probs := make([]float64, len(scoredList))
+	actsOut := make([]int, len(scoredList))
+	candsOut := make([]NychieMoveCandidate, len(scoredList))
+	var pSum float64
+	scale := 45.0 * math.Max(temp, 0.15)
+	for i, item := range scoredList {
+		w := math.Exp(math.Max((item.score-maxS)/scale, -20.0))
+		probs[i] = w
+		pSum += w
+		actsOut[i] = item.act
+		candsOut[i] = NychieMoveCandidate{UCI: item.uci}
+	}
+	for i := range probs {
+		probs[i] /= pSum
+		candsOut[i].Probability = probs[i]
+	}
+	return candsOut, actsOut, probs
+}
+
 func (e *NychieChessEngine) ChooseMove(b *Board, temperature float64) (NychieEvalResult, error) {
 	start := time.Now()
 	legal := b.LegalMoves()
@@ -367,62 +557,15 @@ func (e *NychieChessEngine) ChooseMove(b *Board, temperature float64) (NychieEva
 		actionMap[act] = append(actionMap[act], mv)
 	}
 
-	temp := temperature
-	if temp <= 0 {
-		temp = 0.25
-	}
-
-	maxLogit := math.Inf(-1)
-	scaled := make([]float64, len(actions))
-	for i, act := range actions {
-		v := float64(logits[act]) / temp
-		scaled[i] = v
-		if v > maxLogit {
-			maxLogit = v
-		}
-	}
-
-	probs := make([]float64, len(actions))
-	var sumExp float64
-	for i, v := range scaled {
-		p := math.Exp(v - maxLogit)
-		probs[i] = p
-		sumExp += p
-	}
-	for i := range probs {
-		probs[i] /= sumExp
-	}
-
-	pickMoveForAction := func(act int) Move {
-		cands := actionMap[act]
-		for _, c := range cands {
-			if c.Promotion == Queen {
-				return c
-			}
-		}
-		return cands[0]
-	}
-
-	type scored struct {
-		uci  string
-		prob float64
-	}
-	ranked := make([]scored, len(actions))
-	for i, act := range actions {
-		ranked[i] = scored{uci: pickMoveForAction(act).UCI, prob: probs[i]}
-	}
-	sort.Slice(ranked, func(i, j int) bool {
-		return ranked[i].prob > ranked[j].prob
-	})
-
-	chosenUCI := ranked[0].uci
-	if temperature > 0.05 {
+	ranked, _, probs := rankMovesTactical(b, &logits, actionMap, actions, temperature)
+	chosenUCI := ranked[0].UCI
+	if temperature > 0.05 && len(ranked) > 1 {
 		r := rand.Float64()
 		var cum float64
 		for i, p := range probs {
 			cum += p
 			if r <= cum {
-				chosenUCI = pickMoveForAction(actions[i]).UCI
+				chosenUCI = ranked[i].UCI
 				break
 			}
 		}
@@ -432,15 +575,11 @@ func (e *NychieChessEngine) ChooseMove(b *Board, temperature float64) (NychieEva
 	if len(ranked) < topN {
 		topN = len(ranked)
 	}
-	cands := make([]NychieMoveCandidate, topN)
-	for i := 0; i < topN; i++ {
-		cands[i] = NychieMoveCandidate{UCI: ranked[i].uci, Probability: ranked[i].prob}
-	}
 
 	return NychieEvalResult{
 		BestMove:   chosenUCI,
 		Value:      val,
-		Candidates: cands,
+		Candidates: ranked[:topN],
 		LatencyMs:  time.Since(start).Milliseconds(),
 	}, nil
 }

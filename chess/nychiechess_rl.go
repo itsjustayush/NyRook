@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"sort"
 	"time"
 )
 
@@ -49,44 +48,9 @@ func (e *NychieChessEngine) ChooseMoveForSelfPlay(b *Board, temperature float64)
 		actionMap[act] = append(actionMap[act], mv)
 	}
 
-	temp := temperature
-	if temp <= 0 {
-		temp = 0.6
-	}
-
-	maxLogit := math.Inf(-1)
-	scaled := make([]float64, len(actions))
-	for i, act := range actions {
-		v := float64(logits[act]) / temp
-		scaled[i] = v
-		if v > maxLogit {
-			maxLogit = v
-		}
-	}
-
-	probs := make([]float64, len(actions))
-	var sumExp float64
-	for i, v := range scaled {
-		p := math.Exp(v - maxLogit)
-		probs[i] = p
-		sumExp += p
-	}
-	for i := range probs {
-		probs[i] /= sumExp
-	}
-
-	pickMoveForAction := func(act int) Move {
-		cands := actionMap[act]
-		for _, c := range cands {
-			if c.Promotion == Queen {
-				return c
-			}
-		}
-		return cands[0]
-	}
-
+	ranked, actsOut, probs := rankMovesTactical(b, &logits, actionMap, actions, temperature)
 	chosenIdx := 0
-	if temperature > 0.05 {
+	if temperature > 0.05 && len(ranked) > 1 {
 		r := rand.Float64()
 		var cum float64
 		for i, p := range probs {
@@ -96,37 +60,13 @@ func (e *NychieChessEngine) ChooseMoveForSelfPlay(b *Board, temperature float64)
 				break
 			}
 		}
-	} else {
-		bestP := -1.0
-		for i, p := range probs {
-			if p > bestP {
-				bestP = p
-				chosenIdx = i
-			}
-		}
 	}
+	chosenAct := actsOut[chosenIdx]
+	chosenUCI := ranked[chosenIdx].UCI
 
-	chosenAct := actions[chosenIdx]
-	chosenMove := pickMoveForAction(chosenAct)
-
-	type scored struct {
-		uci  string
-		prob float64
-	}
-	ranked := make([]scored, len(actions))
-	for i, act := range actions {
-		ranked[i] = scored{uci: pickMoveForAction(act).UCI, prob: probs[i]}
-	}
-	sort.Slice(ranked, func(i, j int) bool {
-		return ranked[i].prob > ranked[j].prob
-	})
 	topN := 5
 	if len(ranked) < topN {
 		topN = len(ranked)
-	}
-	cands := make([]NychieMoveCandidate, topN)
-	for i := 0; i < topN; i++ {
-		cands[i] = NychieMoveCandidate{UCI: ranked[i].uci, Probability: ranked[i].prob}
 	}
 
 	turn := 1.0
@@ -144,9 +84,9 @@ func (e *NychieChessEngine) ChooseMoveForSelfPlay(b *Board, temperature float64)
 	}
 
 	return NychieEvalResult{
-		BestMove:   chosenMove.UCI,
+		BestMove:   chosenUCI,
 		Value:      val,
-		Candidates: cands,
+		Candidates: ranked[:topN],
 		LatencyMs:  time.Since(start).Milliseconds(),
 	}, sample, nil
 }
