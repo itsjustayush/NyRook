@@ -308,10 +308,15 @@ func linear(in []float32, inDim int, out []float32, outDim int, w, b []float32, 
 }
 
 func (e *NychieChessEngine) Forward(x *[15 * 64]float32) (policy [4096]float32, value float64, err error) {
+	policy, value, _, _, err = e.ForwardWithHidden(x)
+	return policy, value, err
+}
+
+func (e *NychieChessEngine) ForwardWithHidden(x *[15 * 64]float32) (policy [4096]float32, value float64, pHidden [1024]float32, vHidden [256]float32, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.ensureLoadedLocked(); err != nil {
-		return policy, 0, err
+		return policy, 0, pHidden, vHidden, err
 	}
 
 	b0 := make([]float32, 128*64)
@@ -326,19 +331,17 @@ func (e *NychieChessEngine) Forward(x *[15 * 64]float32) (policy [4096]float32, 
 
 	pConv := make([]float32, 64*64)
 	conv1x1ReLU(b3, 128, pConv, 64, e.pConvW, e.pConvB)
-	pFC1 := make([]float32, 1024)
-	linear(pConv, 4096, pFC1, 1024, e.pFC1W, e.pFC1B, true)
-	linear(pFC1, 1024, policy[:], 4096, e.pFC2W, e.pFC2B, false)
+	linear(pConv, 4096, pHidden[:], 1024, e.pFC1W, e.pFC1B, true)
+	linear(pHidden[:], 1024, policy[:], 4096, e.pFC2W, e.pFC2B, false)
 
 	vConv := make([]float32, 32*64)
 	conv1x1ReLU(b3, 128, vConv, 32, e.vConvW, e.vConvB)
-	vFC1 := make([]float32, 256)
-	linear(vConv, 2048, vFC1, 256, e.vFC1W, e.vFC1B, true)
+	linear(vConv, 2048, vHidden[:], 256, e.vFC1W, e.vFC1B, true)
 	var vOut [1]float32
-	linear(vFC1, 256, vOut[:], 1, e.vFC2W, e.vFC2B, false)
+	linear(vHidden[:], 256, vOut[:], 1, e.vFC2W, e.vFC2B, false)
 
 	value = math.Tanh(float64(vOut[0]))
-	return policy, value, nil
+	return policy, value, pHidden, vHidden, nil
 }
 
 func (e *NychieChessEngine) ChooseMove(b *Board, temperature float64) (NychieEvalResult, error) {

@@ -26,4 +26,15 @@ func TestNychieChessInference(t *testing.T) {
 		t.Fatalf("chosen move %s is not legal: %v", res.BestMove, err)
 	}
 	t.Logf("BestMove=%s Value=%.4f Latency=%dms Top=%+v", res.BestMove, res.Value, res.LatencyMs, res.Candidates)
+
+	// Verify Self-Play + RL update
+	res2, sample, err := eng.ChooseMoveForSelfPlay(b, 0.7)
+	if err != nil || sample == nil || res2.BestMove == "" {
+		t.Fatalf("ChooseMoveForSelfPlay failed: %v", err)
+	}
+	metrics, err := eng.ReinforceUpdate([]SelfPlaySample{*sample}, 1.0, 0.0005)
+	if err != nil {
+		t.Fatalf("ReinforceUpdate failed: %v", err)
+	}
+	t.Logf("RLMetrics=%+v", metrics)
 }
