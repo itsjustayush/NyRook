@@ -3,3 +3,9 @@
 *.out
 *.log
 
+web/node_modules/
+web/dist/
+web/.wrangler/
+web/.dev-registry/
+web/.freebuff/
+web/.dev.vars

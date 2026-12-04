@@ -1,0 +1,20 @@
+# Optional: give the server-side "NyRook AI" seat a brain.
+#
+# Any OpenAI-compatible endpoint that accepts POST /chat/completions.
+# Point this at your own model to play against it.
+AI_BASE_URL=https://api.example.com/v1
+AI_MODEL=my-chess-model
+AI_API_KEY=
+
+# Finished games are POSTed here as PGN training data, authenticated with
+# AI_API_KEY. Defaults to the AI_BASE_URL host: /v1 becomes
+# /api/chess/pgn/ingest. Set this only for a different dataset host.
+AI_INGEST_URL=
+
+# Or delegate the seat to an MCP server exposing a `choose_move` tool.
+# AI_MCP_URL wins over AI_BASE_URL when both are set.
+AI_MCP_URL=
+AI_MCP_TOKEN=
+
+# Display name for the house seat. Defaults to "NyRook AI".
+AI_NAME=NyRook AI
